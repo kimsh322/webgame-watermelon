@@ -207,7 +207,7 @@ src/
 - ✅ 첫 배포 완료 (URL이 인터넷에 존재)
 - ✅ 게임오버까지 갔을 때 "한 판 더" 누르고 싶어짐
 
-## The Assignment (지금 당장 할 일)
+## 진행 상황
 
-이 plan.md를 읽고 OK면 → main.ts 부트스트랩 + Matter.js 셋업부터 시작.
-일단 박스 안에 행성 1단계 하나 떨어뜨리는 것부터.
+Phase 1 (MVP) 거의 완료. 다음 작업, 보류 사항(PNG 에셋), Phaser 함정 메모는
+[`../TODOS.md`](../TODOS.md) 참고.

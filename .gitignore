@@ -1,2 +1,7 @@
 node_modules/
 dist/
+.DS_Store
+*.log
+
+# 작업 중 PNG 원본 백업 (보존 필요하면 별도 보관)
+public/assets/_original/
