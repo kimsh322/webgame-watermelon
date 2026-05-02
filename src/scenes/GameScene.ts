@@ -2,30 +2,60 @@ import Phaser from "phaser";
 import {
   PLANETS,
   LAYOUT,
+  MAX_LEVEL,
   getPlanet,
   randomDroppableLevel,
+  type PlanetConfig,
 } from "../config";
+
+const PLANET_LEVEL_KEY = "level";
+const MERGING_FLAG = "merging";
+
+interface MergeRequest {
+  goA: Phaser.GameObjects.Image;
+  goB: Phaser.GameObjects.Image;
+  midX: number;
+  midY: number;
+  levelA: number;
+}
 
 export class GameScene extends Phaser.Scene {
   private nextLevel = 1;
   private nextPreview!: Phaser.GameObjects.Image;
   private canDrop = true;
+  private mergeQueue: MergeRequest[] = [];
 
   constructor() {
     super({ key: "Game" });
   }
 
+  preload(): void {
+    PLANETS.forEach((p) => {
+      if (p.textureUrl) {
+        this.load.image(this.textureKey(p.level), p.textureUrl);
+      }
+    });
+  }
+
   create(): void {
-    this.generateTextures();
+    this.generateFallbackTextures();
     this.createWalls();
     this.drawBoxOutline();
     this.spawnNextPreview();
     this.setupInput();
+    this.setupMergeListener();
   }
 
-  private generateTextures(): void {
+  // --- 텍스처 ---
+
+  private textureKey(level: number): string {
+    return `planet-${level}`;
+  }
+
+  private generateFallbackTextures(): void {
+    // textureUrl 없는 단계는 색 원으로 fallback. 외부 에셋 있으면 preload에서 이미 로드됨.
     PLANETS.forEach((p) => {
-      const key = `planet-${p.level}`;
+      const key = this.textureKey(p.level);
       if (this.textures.exists(key)) return;
       const size = p.radius * 2;
       const g = this.make.graphics({ x: 0, y: 0 }, false);
@@ -37,6 +67,8 @@ export class GameScene extends Phaser.Scene {
       g.destroy();
     });
   }
+
+  // --- 박스 ---
 
   private createWalls(): void {
     const { boxLeft, boxRight, boxTop, boxBottom, wallThickness } = LAYOUT;
@@ -73,15 +105,35 @@ export class GameScene extends Phaser.Scene {
     g.strokeRect(boxLeft, boxTop, boxRight - boxLeft, boxBottom - boxTop);
   }
 
+  // --- 미리보기 + 입력 ---
+
   private spawnNextPreview(): void {
     this.nextLevel = randomDroppableLevel();
-    if (this.nextPreview) this.nextPreview.destroy();
-    this.nextPreview = this.add.image(
-      LAYOUT.canvasWidth / 2,
-      LAYOUT.dropY,
-      `planet-${this.nextLevel}`
+    const planet = getPlanet(this.nextLevel);
+
+    if (!this.nextPreview) {
+      // 최초 1회: 가운데에서 시작
+      this.nextPreview = this.add.image(
+        LAYOUT.canvasWidth / 2,
+        LAYOUT.dropY,
+        this.textureKey(this.nextLevel)
+      );
+      this.nextPreview.setAlpha(0.6);
+    } else {
+      // 기존 위치 유지하면서 텍스처만 교체 → 떨어뜨린 자리에 그대로 등장
+      this.nextPreview.setTexture(this.textureKey(this.nextLevel));
+    }
+
+    this.nextPreview.setDisplaySize(planet.radius * 2, planet.radius * 2);
+
+    // 새 행성 반지름에 맞춰 X 다시 클램프 (큰 행성이면 박스 침범 방지)
+    this.nextPreview.x = Phaser.Math.Clamp(
+      this.nextPreview.x,
+      LAYOUT.boxLeft + planet.radius,
+      LAYOUT.boxRight - planet.radius
     );
-    this.nextPreview.setAlpha(0.6);
+
+    this.nextPreview.setVisible(true);
   }
 
   private setupInput(): void {
@@ -100,21 +152,167 @@ export class GameScene extends Phaser.Scene {
 
   private dropPlanet(): void {
     this.canDrop = false;
-    const planet = getPlanet(this.nextLevel);
     const x = this.nextPreview.x;
-
-    this.matter.add.image(x, LAYOUT.dropY, `planet-${this.nextLevel}`, undefined, {
-      shape: { type: "circle", radius: planet.radius },
-      friction: 0.005,
-      restitution: 0.2,
-      density: 0.001,
-    });
+    this.spawnPlanet(x, LAYOUT.dropY, this.nextLevel);
 
     this.nextPreview.setVisible(false);
-
     this.time.delayedCall(500, () => {
       this.spawnNextPreview();
       this.canDrop = true;
     });
+  }
+
+  // --- 행성 스폰 (드롭 + 합치기 결과 둘 다 사용) ---
+
+  private spawnPlanet(
+    x: number,
+    y: number,
+    level: number
+  ): Phaser.Physics.Matter.Image {
+    const planet = getPlanet(level);
+    const img = this.matter.add.image(
+      x,
+      y,
+      this.textureKey(level),
+      undefined,
+      {
+        shape: { type: "circle", radius: planet.radius },
+        friction: 0.005,
+        restitution: 0.2,
+        density: 0.001,
+      }
+    );
+    // 외부 에셋 사이즈가 달라도 강제 정규화
+    img.setDisplaySize(planet.radius * 2, planet.radius * 2);
+    img.setData(PLANET_LEVEL_KEY, level);
+
+    // 안전망: 어떤 경로로든 이 image가 destroy되면 진행 중 트윈도 같이 정리.
+    // 트윈이 destroy된 Matter body를 건드리면 "Cannot read 'position'" 크래시 발생.
+    img.once(Phaser.GameObjects.Events.DESTROY, () => {
+      this.tweens.killTweensOf(img);
+    });
+
+    return img;
+  }
+
+  // --- 합치기 ---
+
+  private setupMergeListener(): void {
+    // collision 이벤트에서는 큐에만 등록 (시뮬레이션 도중 body 변경 금지)
+    this.matter.world.on(
+      "collisionstart",
+      (event: Phaser.Physics.Matter.Events.CollisionStartEvent) => {
+        for (const pair of event.pairs) {
+          this.queueMerge(pair.bodyA, pair.bodyB);
+        }
+      }
+    );
+    // matter step 끝난 직후 안전하게 destroy + spawn
+    this.matter.world.on("afterupdate", () => this.processMergeQueue());
+  }
+
+  private queueMerge(
+    bodyA: MatterJS.BodyType,
+    bodyB: MatterJS.BodyType
+  ): void {
+    const goA = bodyA.gameObject as Phaser.GameObjects.Image | null;
+    const goB = bodyB.gameObject as Phaser.GameObjects.Image | null;
+    if (!goA || !goB) return; // 한 쪽이 벽 등 정적 바디
+    if (!goA.active || !goB.active) return; // 이미 destroy 예정/완료
+    if (goA.getData(MERGING_FLAG) || goB.getData(MERGING_FLAG)) return;
+
+    const levelA = goA.getData(PLANET_LEVEL_KEY) as number | undefined;
+    const levelB = goB.getData(PLANET_LEVEL_KEY) as number | undefined;
+    if (levelA == null || levelB == null) return;
+    if (levelA !== levelB) return;
+
+    // 같은 프레임 중복 매칭 방지: 이 두 행성은 곧 사라질 예정으로 표시
+    goA.setData(MERGING_FLAG, true);
+    goB.setData(MERGING_FLAG, true);
+
+    this.mergeQueue.push({
+      goA,
+      goB,
+      midX: (goA.x + goB.x) / 2,
+      midY: (goA.y + goB.y) / 2,
+      levelA,
+    });
+  }
+
+  private processMergeQueue(): void {
+    if (this.mergeQueue.length === 0) return;
+
+    // 큐를 일단 비워서 처리 도중 추가되는 것은 다음 프레임으로 미룸
+    const queue = this.mergeQueue;
+    this.mergeQueue = [];
+
+    for (const req of queue) {
+      // 한 행성이 동시에 두 짝과 매칭됐을 가능성 — active 체크로 방어
+      if (!req.goA.active || !req.goB.active) continue;
+
+      // 진행 중인 트윈이 destroy된 body를 건드리지 못하도록 먼저 kill
+      this.tweens.killTweensOf(req.goA);
+      this.tweens.killTweensOf(req.goB);
+
+      req.goA.destroy();
+      req.goB.destroy();
+
+      if (req.levelA >= MAX_LEVEL) {
+        this.playMergeRing(req.midX, req.midY, getPlanet(MAX_LEVEL).radius);
+        this.onMaxLevelMerged();
+        continue;
+      }
+
+      const newLevel = req.levelA + 1;
+      const newPlanet = this.spawnPlanet(req.midX, req.midY, newLevel);
+      this.playMergePopAnim(newPlanet);
+      this.playMergeRing(req.midX, req.midY, getPlanet(newLevel).radius);
+      this.onPlanetMerged(newLevel);
+    }
+  }
+
+  // --- 합쳐질 때 시각 효과 ---
+
+  private playMergePopAnim(planet: Phaser.GameObjects.Image): void {
+    // 외부 에셋이 있을 수 있어서 절대 scale이 아닌 현재 scale 기반으로 처리
+    const targetScaleX = planet.scaleX;
+    const targetScaleY = planet.scaleY;
+    planet.setScale(targetScaleX * 0.4, targetScaleY * 0.4);
+    this.tweens.add({
+      targets: planet,
+      scaleX: targetScaleX,
+      scaleY: targetScaleY,
+      duration: 180,
+      ease: "Back.Out",
+    });
+  }
+
+  private playMergeRing(x: number, y: number, baseRadius: number): void {
+    const ring = this.add.circle(x, y, baseRadius * 0.6, 0xffffff, 0);
+    ring.setStrokeStyle(3, 0xffffff);
+    ring.setDepth(100);
+    this.tweens.add({
+      targets: ring,
+      scale: 2.2,
+      alpha: 0,
+      duration: 280,
+      ease: "Cubic.Out",
+      onComplete: () => ring.destroy(),
+    });
+  }
+
+  // --- 점수 훅 (다음 커밋에서 채움) ---
+
+  private onPlanetMerged(_level: number): void {
+    // TODO: 점수 += level * 10
+  }
+
+  private onMaxLevelMerged(): void {
+    // TODO: 보너스 점수
+  }
+
+  // 외부에서 호출용 (도감 등 미래 기능)
+  public listPlanets(): readonly PlanetConfig[] {
+    return PLANETS;
   }
 }
