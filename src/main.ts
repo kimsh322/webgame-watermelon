@@ -1,20 +1,21 @@
 import Phaser from "phaser";
-import { BootScene } from "./scenes/BootScene";
+import { GameScene } from "./scenes/GameScene";
+import { LAYOUT } from "./config";
 
 const config: Phaser.Types.Core.GameConfig = {
   type: Phaser.AUTO,
-  width: 800,
-  height: 600,
+  width: LAYOUT.canvasWidth,
+  height: LAYOUT.canvasHeight,
   parent: document.body,
-  backgroundColor: "#2d2d2d",
+  backgroundColor: "#0a0a1a",
   physics: {
-    default: "arcade",
-    arcade: {
-      gravity: { x: 0, y: 300 },
+    default: "matter",
+    matter: {
+      gravity: { x: 0, y: 1 },
       debug: false,
     },
   },
-  scene: [BootScene],
+  scene: [GameScene],
 };
 
 new Phaser.Game(config);
