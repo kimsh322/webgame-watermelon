@@ -3,6 +3,8 @@ import {
   PLANETS,
   LAYOUT,
   MAX_LEVEL,
+  HIGH_SCORE_KEY,
+  DEADLINE_GRACE_MS,
   getPlanet,
   randomDroppableLevel,
   type PlanetConfig,
@@ -10,6 +12,8 @@ import {
 
 const PLANET_LEVEL_KEY = "level";
 const MERGING_FLAG = "merging";
+const ENTERED_BOX_KEY = "enteredBox";
+const DANGER_MS_KEY = "dangerMs";
 
 interface MergeRequest {
   goA: Phaser.GameObjects.Image;
@@ -25,6 +29,17 @@ export class GameScene extends Phaser.Scene {
   private canDrop = true;
   private mergeQueue: MergeRequest[] = [];
 
+  // 점수 / 게임오버
+  private score = 0;
+  private highScore = 0;
+  private hasNewHighScore = false;
+  private isGameOver = false;
+  private scoreText!: Phaser.GameObjects.Text;
+  private highScoreText!: Phaser.GameObjects.Text;
+
+  // 활성 행성 추적 (데드라인 체크용)
+  private activePlanets = new Set<Phaser.Physics.Matter.Image>();
+
   constructor() {
     super({ key: "Game" });
   }
@@ -38,12 +53,27 @@ export class GameScene extends Phaser.Scene {
   }
 
   create(): void {
+    // 재시작 시 상태 리셋
+    this.score = 0;
+    this.hasNewHighScore = false;
+    this.isGameOver = false;
+    this.canDrop = true;
+    this.mergeQueue = [];
+    this.activePlanets.clear();
+
     this.generateFallbackTextures();
     this.createWalls();
     this.drawBoxOutline();
+    this.drawDeadline();
+    this.createScoreUI();
     this.spawnNextPreview();
     this.setupInput();
     this.setupMergeListener();
+  }
+
+  update(_time: number, delta: number): void {
+    if (this.isGameOver) return;
+    this.checkDeadline(delta);
   }
 
   // --- 텍스처 ---
@@ -111,8 +141,10 @@ export class GameScene extends Phaser.Scene {
     this.nextLevel = randomDroppableLevel();
     const planet = getPlanet(this.nextLevel);
 
-    if (!this.nextPreview) {
-      // 최초 1회: 가운데에서 시작
+    // 재시작 시 stale 참조 방지: destroy된 GameObject는 .scene이 undefined.
+    // (Phaser는 scene restart 시 인스턴스를 재사용하므로 멤버에 stale 참조가 남음)
+    const isStale = !this.nextPreview || !this.nextPreview.scene;
+    if (isStale) {
       this.nextPreview = this.add.image(
         LAYOUT.canvasWidth / 2,
         LAYOUT.dropY,
@@ -185,11 +217,17 @@ export class GameScene extends Phaser.Scene {
     // 외부 에셋 사이즈가 달라도 강제 정규화
     img.setDisplaySize(planet.radius * 2, planet.radius * 2);
     img.setData(PLANET_LEVEL_KEY, level);
+    // 데드라인 추적용 — 박스 안에 한 번 들어왔는지 + 위험 누적 시간
+    img.setData(ENTERED_BOX_KEY, false);
+    img.setData(DANGER_MS_KEY, 0);
+
+    this.activePlanets.add(img);
 
     // 안전망: 어떤 경로로든 이 image가 destroy되면 진행 중 트윈도 같이 정리.
     // 트윈이 destroy된 Matter body를 건드리면 "Cannot read 'position'" 크래시 발생.
     img.once(Phaser.GameObjects.Events.DESTROY, () => {
       this.tweens.killTweensOf(img);
+      this.activePlanets.delete(img);
     });
 
     return img;
@@ -301,14 +339,130 @@ export class GameScene extends Phaser.Scene {
     });
   }
 
-  // --- 점수 훅 (다음 커밋에서 채움) ---
+  // --- 점수 ---
 
-  private onPlanetMerged(_level: number): void {
-    // TODO: 점수 += level * 10
+  private onPlanetMerged(level: number): void {
+    this.addScore(level * 10);
   }
 
   private onMaxLevelMerged(): void {
-    // TODO: 보너스 점수
+    // 9단계(태양) + 9단계 보너스
+    this.addScore(MAX_LEVEL * 10 * 2);
+  }
+
+  private addScore(amount: number): void {
+    this.score += amount;
+    this.scoreText.setText(String(this.score));
+    if (this.score > this.highScore) {
+      this.highScore = this.score;
+      this.highScoreText.setText(`최고  ${this.highScore}`);
+      this.hasNewHighScore = true;
+    }
+  }
+
+  private createScoreUI(): void {
+    this.highScore = this.loadHighScore();
+
+    this.scoreText = this.add.text(20, 14, "0", {
+      fontSize: "32px",
+      color: "#ffffff",
+      fontStyle: "bold",
+    });
+    this.add.text(20, 56, "점수", {
+      fontSize: "12px",
+      color: "#888888",
+    });
+
+    this.highScoreText = this.add
+      .text(LAYOUT.canvasWidth - 20, 28, `최고  ${this.highScore}`, {
+        fontSize: "14px",
+        color: "#888888",
+      })
+      .setOrigin(1, 0);
+  }
+
+  private loadHighScore(): number {
+    try {
+      const v = localStorage.getItem(HIGH_SCORE_KEY);
+      const n = v ? Number(v) : 0;
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private saveHighScore(value: number): void {
+    try {
+      localStorage.setItem(HIGH_SCORE_KEY, String(value));
+    } catch {
+      // localStorage 비활성/private 모드 — 무시
+    }
+  }
+
+  // --- 데드라인 / 게임오버 ---
+
+  private drawDeadline(): void {
+    const g = this.add.graphics();
+    g.lineStyle(1, 0xff5555, 0.4);
+    g.beginPath();
+    // 점선 (점선 길이 6, 간격 6)
+    for (let x = LAYOUT.boxLeft; x < LAYOUT.boxRight; x += 12) {
+      g.moveTo(x, LAYOUT.deadlineY);
+      g.lineTo(x + 6, LAYOUT.deadlineY);
+    }
+    g.strokePath();
+  }
+
+  private checkDeadline(delta: number): void {
+    for (const go of this.activePlanets) {
+      if (!go.active) continue;
+
+      const level = go.getData(PLANET_LEVEL_KEY) as number | undefined;
+      if (level == null) continue;
+
+      const planet = getPlanet(level);
+      const top = go.y - planet.radius;
+
+      // 박스 안에 한 번도 안 들어온 행성(스폰 직후 등)은 무시.
+      // 박스 안 = 행성 윗면이 데드라인 아래로 내려간 적이 있는 상태.
+      const enteredBox = go.getData(ENTERED_BOX_KEY) as boolean;
+      if (!enteredBox) {
+        if (top >= LAYOUT.deadlineY) {
+          go.setData(ENTERED_BOX_KEY, true);
+        }
+        continue;
+      }
+
+      if (top < LAYOUT.deadlineY) {
+        // 데드라인 위로 올라옴 → 위험 시간 누적
+        const elapsed =
+          ((go.getData(DANGER_MS_KEY) as number) ?? 0) + delta;
+        go.setData(DANGER_MS_KEY, elapsed);
+        if (elapsed >= DEADLINE_GRACE_MS) {
+          this.triggerGameOver();
+          return;
+        }
+      } else {
+        // 안전 구역 → 누적 리셋
+        go.setData(DANGER_MS_KEY, 0);
+      }
+    }
+  }
+
+  private triggerGameOver(): void {
+    if (this.isGameOver) return;
+    this.isGameOver = true;
+    this.canDrop = false;
+
+    if (this.hasNewHighScore) {
+      this.saveHighScore(this.highScore);
+    }
+
+    this.scene.start("GameOver", {
+      score: this.score,
+      highScore: this.highScore,
+      isNewHighScore: this.hasNewHighScore,
+    });
   }
 
   // 외부에서 호출용 (도감 등 미래 기능)

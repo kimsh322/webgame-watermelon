@@ -39,6 +39,11 @@ export const LAYOUT = {
   boxRight: 440,
   boxTop: 120,
   boxBottom: 710,
+  // 데드라인: 박스 상단보다 살짝 아래. 행성이 이 라인 위에 2초 이상 머물면 게임오버.
+  deadlineY: 180,
   dropY: 80,
   wallThickness: 10,
 } as const;
+
+export const HIGH_SCORE_KEY = "planet-merge-high-score";
+export const DEADLINE_GRACE_MS = 2000;
